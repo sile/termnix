@@ -2,15 +2,21 @@
 name = "termnix"
 version = "0.5.3"
 edition = "2024"
-exclude = ["backlog/"]
 rust-version = "1.98"
 description = "A Unix-only library for PTY-backed child processes and terminal emulation"
 license = "MIT"
-homepage = "https://github.com/sile/termnix"
 repository = "https://github.com/sile/termnix"
 readme = "README.md"
 keywords = ["terminal", "emulator", "pty", "unix"]
 categories = ["command-line-interface"]
+include = [
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+    "/examples/**/*.rs",
+    "/src/**/*.rs",
+    "/tests/**/*.rs",
+]
 
 [dependencies]
 libc = "0.2"

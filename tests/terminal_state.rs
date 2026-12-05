@@ -313,9 +313,8 @@ fn compare_snapshot_to_reference(
         },
         "{desc}; cursor mismatch"
     );
-    for row in 0..rows as usize {
-        for col in 0..cols as usize {
-            let expected = reference.grid[row][col];
+    for (row, expected_row) in reference.grid.iter().enumerate().take(rows as usize) {
+        for (col, expected) in expected_row.iter().enumerate().take(cols as usize) {
             let actual = snap
                 .cell(termnix::Position {
                     row: row as u16,
