@@ -333,8 +333,9 @@ impl Pty {
 /// `setpgid`, which is what a multiplexer's nested session does -- is not
 /// reached, and nothing here can find it: the session knows only the direct
 /// child. Once the direct child has been reaped (`exit_status().is_some()`),
-/// `Drop` sends no signal at all; kill the group before reaping if it needs
-/// one.
+/// `Drop` does no cleanup at all -- it sends no signal and waits for nothing,
+/// only closing the master if it is still open; kill the group before the
+/// reap if it needs one.
 pub struct Session {
     pty: Option<Pty>,
     term: TerminalState,
@@ -874,8 +875,9 @@ impl Session {
     /// sig)`), which the child joined at `setsid` before `exec`. A process
     /// that moved to another process group -- for example a grandchild that
     /// called `setsid` or `setpgid` -- is not reached; see [`Session`] for the
-    /// whole contract. Once the child is reaped no signal is sent and
-    /// [`SignalOutcome::AlreadyReaped`] is returned.
+    /// whole contract. The call never signals a reaped child: it returns
+    /// [`SignalOutcome::AlreadyReaped`] when the session still owns the child,
+    /// and [`ErrorKind::BrokenPipe`] once the session no longer owns it.
     ///
     /// See [`SignalOutcome`] for what each result means for the caller.
     pub fn terminate(&mut self) -> io::Result<SignalOutcome> {
@@ -895,8 +897,9 @@ impl Session {
     /// The group is the direct child's original process group (`kill(-pgid,
     /// sig)`). A process in another group -- a grandchild that called `setsid`
     /// or `setpgid` -- is not reached; see [`Session`] for the whole contract.
-    /// Once the child is reaped no signal is sent and
-    /// [`SignalOutcome::AlreadyReaped`] is returned.
+    /// The call never signals a reaped child: it returns
+    /// [`SignalOutcome::AlreadyReaped`] when the session still owns the child,
+    /// and [`ErrorKind::BrokenPipe`] once the session no longer owns it.
     ///
     /// See [`SignalOutcome`] for what each result means for the caller.
     pub fn force_terminate(&mut self) -> io::Result<SignalOutcome> {
@@ -915,8 +918,8 @@ impl Session {
     /// The `SIGKILL` goes to the direct child's original process group only,
     /// the same scope as [`Session::force_terminate()`]; a process in a group
     /// of its own is not reached. See [`Session`] for the whole contract. If
-    /// the child was already reaped, no signal is sent and the cached status
-    /// is returned.
+    /// the child was already reaped, no signal is sent -- the master is closed
+    /// and the cached status returned.
     ///
     /// This consumes the session and may block while reaping. Both this and
     /// [`Drop`] can block for as long as the child takes to die, so a session
