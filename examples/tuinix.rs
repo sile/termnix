@@ -78,6 +78,8 @@ enum PollTarget {
     HostResize,
     /// PTY fd of session `usize`.
     Session(usize),
+    /// Exit fd (`Session::exit_source`) of session `usize`.
+    SessionExit(usize),
 }
 
 /// One fd registered with `poll`, paired with its owner.
@@ -196,6 +198,18 @@ impl App {
             screen_dirty: true,
             prev_frame: None,
         })
+    }
+
+    /// Whether any session still needs the process-poll timer.
+    ///
+    /// A session with an exit fd wakes the loop on exit by itself; one
+    /// without (`exit_source()` is `None`: this platform has no `pidfd`, or
+    /// the session is `Closing`) needs the deadline to run `try_wait()`.
+    fn any_needs_process_poll(&self) -> bool {
+        self.sessions
+            .iter()
+            .flatten()
+            .any(|session| session.exit_source().is_none())
     }
 
     /// Reaps children when the process-poll deadline passes.
@@ -477,6 +491,15 @@ fn build_poll_entries(
                 target: PollTarget::Session(slot),
             });
         }
+        // The exit fd, where the platform has one, wakes the loop when the
+        // child exits instead of waiting for the process-poll timer.
+        if let Some(pidfd) = session.exit_source() {
+            entries.push(PollEntry {
+                fd: pidfd,
+                events: libc::POLLIN,
+                target: PollTarget::SessionExit(slot),
+            });
+        }
     }
     entries
 }
@@ -519,13 +542,25 @@ fn classify_revents(entry: PollEntry, revents: i16) -> PollOutcome {
                 PollOutcome::Idle
             }
         }
+        PollTarget::SessionExit(slot) => {
+            if revents & libc::POLLNVAL != 0 {
+                PollOutcome::SessionError(slot)
+            } else if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                // A readable exit fd only says the child exited; the session
+                // is forwarded so the next loop calls `try_wait()` as usual.
+                PollOutcome::SessionReady(slot)
+            } else {
+                PollOutcome::Idle
+            }
+        }
     }
 }
 
 /// Runs `poll` over `entries`, returning one outcome per entry.
 ///
 /// `EINTR` is retried by the caller: it returns no outcomes and the loop
-/// rechecks its state. The timeout is in milliseconds and never negative.
+/// rechecks its state. The timeout is in milliseconds; `-1` blocks until a fd
+/// is ready.
 fn poll_once(entries: &[PollEntry], timeout_ms: i32) -> Result<Vec<PollOutcome>, AppError> {
     if entries.is_empty() {
         let rc = unsafe { libc::poll(std::ptr::null_mut(), 0, timeout_ms) };
@@ -922,8 +957,12 @@ fn run_loop(
         );
         let timeout = if app.any_needs_pump() {
             0
-        } else {
+        } else if app.any_needs_process_poll() {
             poll_timeout_ms(app.next_process_poll)
+        } else {
+            // Every session has an exit fd, so the wait can block until
+            // something is readable.
+            -1
         };
         for outcome in poll_once(&entries, timeout)? {
             match outcome {
