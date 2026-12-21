@@ -24,13 +24,16 @@
 //!     //    registration and wait. `interests` is re-read every round
 //!     //    because it changes as the write queue drains and decoding
 //!     //    resumes.
+//!     let fd = session.fd();
+//!     let exit_fd = session.exit_source();
 //!     let interests = session.interests();
-//!     if session.fd().is_none() {
+//!     if fd.is_none() && exit_fd.is_none() {
 //!         break;
 //!     }
-//! #   let _ = interests;
-//!     // 3. poll(...) on session.fd() for interests, with a bounded timeout
-//!     //    while the child is not yet reaped, then loop.
+//! #   let _ = (fd, interests);
+//!     // 3. poll(...) on fd for interests and, when `exit_fd` is `Some`, on
+//!     //    that second fd for `POLLIN` (child exit). Bound the timeout while
+//!     //    the child is not yet reaped and there is no exit fd, then loop.
 //! #   break;
 //! }
 //! # Ok(())
@@ -49,9 +52,16 @@
 //! queued to write), while the child may still be unreaped; a poll with no
 //! timeout, or with `-1`, then waits for a readiness edge that can never come
 //! and never calls `try_wait()` again. A loop that waits on the fd must
-//! therefore bound its timeout (or otherwise keep calling `try_wait()`) while
-//! any session is in [`SessionStatus::Eof`], or in general may hold an
-//! unreaped child. The examples do this: `examples/headless.rs` and
+//! therefore keep calling `try_wait()` while any session is in
+//! [`SessionStatus::Eof`], or in general may hold an unreaped child.
+//!
+//! On Linux (5.3 and later) [`Session::exit_source()`] returns a second fd, a
+//! `pidfd` that becomes readable when the child exits. Register it alongside
+//! `Session::fd()` and the loop wakes on the exit itself instead of on a
+//! timer. Where there is no such fd (macOS, an older kernel, or a session in
+//! `Closing`), `exit_source()` is `None` and the loop must bound its timeout
+//! (or otherwise keep calling `try_wait()`) while `status()` is `Eof` or
+//! `Closing`. The examples do this: `examples/headless.rs` and
 //! `examples/tuinix.rs` poll the child every 50 ms and cap the poll timeout at
 //! the next process poll.
 //!
@@ -316,6 +326,13 @@ impl Pty {
         }
     }
 
+    fn exit_fd(&self) -> Option<RawFd> {
+        match self {
+            Self::Live(pty) => pty.exit_fd(),
+            Self::Closing(_) => None,
+        }
+    }
+
     fn pid(&self) -> Option<u32> {
         match self {
             Self::Live(pty) => Some(pty.pid()),
@@ -427,6 +444,45 @@ impl Session {
         self.pty.as_ref().and_then(Pty::fd)
     }
 
+    /// Returns a fd that becomes readable when the direct child has exited,
+    /// if this platform offers one and the session still owns the child.
+    ///
+    /// This is a second fd, distinct from [`Session::fd()`]: a poll loop
+    /// registers both and reads `POLLIN` on the first for I/O and on this one
+    /// for the child's exit. It is owned by the session and valid until the
+    /// child is reaped, the session is closed, or the session is dropped; the
+    /// session closes it, so the caller must not, and like [`Session::fd()`]
+    /// the value must be dropped from the loop's poll set once this method
+    /// returns `None`.
+    ///
+    /// The fd is opened once, at spawn, and this method performs no syscall
+    /// and returns the same value while the child is unreaped. `None` means
+    /// there is no exit fd here: the platform has no `pidfd` (macOS, a Linux
+    /// kernel before 5.3, or a filter refusing the syscall), the session is
+    /// [`SessionStatus::Closing`] (the master and the fd are closed together),
+    /// or the child has been reaped. In those cases a loop keeps the bounded
+    /// timeout described in [`Session`] while `status()` is
+    /// [`SessionStatus::Eof`] or [`SessionStatus::Closing`].
+    ///
+    /// Readable means the child has exited; it does not reap the child. As in
+    /// [`Session::interests()`], the loop follows the readiness with
+    /// [`Session::try_wait()`], which is still the only call that records the
+    /// exit.
+    ///
+    /// ```no_run
+    /// # let session: termnix::Session = unimplemented!();
+    /// if let Some(pidfd) = session.exit_source() {
+    ///     // Register `pidfd` with the loop alongside `session.fd()`.
+    ///     let _ = pidfd;
+    /// }
+    /// ```
+    pub fn exit_source(&self) -> Option<RawFd> {
+        if self.phase == Phase::Closing || self.phase == Phase::Reaped {
+            return None;
+        }
+        self.pty.as_ref().and_then(Pty::exit_fd)
+    }
+
     /// Returns the direct child's process id, or `None` once it is gone.
     ///
     /// The value is the pid of the direct child, which equals its process
@@ -475,8 +531,9 @@ impl Session {
     /// is [`SessionStatus::Eof`] `readable` is false and, with nothing queued
     /// to write, the whole set is empty, even if the child is still unreaped.
     /// A poll loop blocking on `interests()` with no timeout therefore stops
-    /// calling `try_wait()` just when that is the only way to notice the exit:
-    /// bound the timeout (see [`Session`]).
+    /// calling `try_wait()` just when that is the only way to notice the exit.
+    /// On Linux [`Session::exit_source()`] returns a second fd that wakes on
+    /// that exit; where there is none, bound the timeout (see [`Session`]).
     pub fn interests(&self) -> Interests {
         if self.phase == Phase::Closing || self.phase == Phase::Reaped {
             return Interests::default();
@@ -764,12 +821,14 @@ impl Session {
     /// A child that has exited is not a session that is over; for the yes/no
     /// question alone, [`Session::exit_status()`] answers without a syscall.
     ///
-    /// This is the only way to notice that the child has exited: the ready
+    /// This is the only call that records the child's exit: the ready
     /// interest reported by [`Session::interests()`] does not cover it, and
     /// once the session is [`SessionStatus::Eof`] `interests()` can be empty
-    /// while the child is still unreaped. A loop that blocks on the fd must
-    /// call `try_wait()` (or bound its poll timeout) so it keeps doing so; see
-    /// [`Session`].
+    /// while the child is still unreaped. Where the platform offers one,
+    /// [`Session::exit_source()`] gives a fd that becomes readable on the
+    /// exit, and the loop follows that readiness with `try_wait()`. A loop
+    /// without that fd must bound its poll timeout so it keeps calling
+    /// `try_wait()`; see [`Session`].
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         if let Some(status) = self.exit_status {
             return Ok(Some(status));

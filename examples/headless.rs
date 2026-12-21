@@ -270,27 +270,47 @@ fn poll_once(
     if interests.writable {
         events |= libc::POLLOUT;
     }
-    if events == 0 {
-        // No I/O interest: wait until the process-poll deadline.
+
+    // A second fd, where the platform has one, becomes readable when the
+    // child exits; registering it lets the loop wake on the exit itself
+    // instead of on the next process-poll timer.
+    let exit_fd = session.exit_source();
+    let mut pollfds = Vec::with_capacity(2);
+    if events != 0 {
+        pollfds.push(libc::pollfd {
+            fd: fd as RawFd,
+            events,
+            revents: 0,
+        });
+    }
+    if let Some(pidfd) = exit_fd {
+        pollfds.push(libc::pollfd {
+            fd: pidfd as RawFd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+    if pollfds.is_empty() {
+        // No I/O interest and no exit fd: wait until the process-poll
+        // deadline so `try_wait()` runs again.
         let timeout = poll_timeout_ms(deadline, next_process_poll);
         let rc = unsafe { libc::poll(std::ptr::null_mut(), 0, timeout) };
         return map_poll_rc(rc);
     }
 
-    let mut pollfd = libc::pollfd {
-        fd: fd as RawFd,
-        events,
-        revents: 0,
-    };
     let timeout = poll_timeout_ms(deadline, next_process_poll);
-    let rc = unsafe { libc::poll(&mut pollfd, 1, timeout) };
+    let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, timeout) };
     map_poll_rc(rc)?;
-    if pollfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
-        return Err(AppError::msg(format!(
-            "poll reported error on session fd: revents={}",
-            pollfd.revents
-        )));
+    for pollfd in &pollfds {
+        if pollfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err(AppError::msg(format!(
+                "poll reported error on session fd: revents={}",
+                pollfd.revents
+            )));
+        }
     }
+    // A readable exit fd only says the child exited; the next loop iteration
+    // calls `try_wait()` as it always does, and that records the status.
     Ok(())
 }
 

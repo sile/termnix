@@ -747,6 +747,83 @@ fn child_pid_stays_available_until_reap() {
 }
 
 #[test]
+fn exit_source_is_a_stable_second_fd_until_reap() {
+    let mut session = spawn_session("printf 'bye\\n'; exit 0");
+
+    // The fd is opened at spawn and handed out unchanged while the child is
+    // unreaped; it is distinct from the master fd.
+    let first = session.exit_source();
+    assert_ne!(first, session.fd(), "exit fd must differ from the master");
+    assert_eq!(session.exit_source(), first, "exit_source is stable");
+
+    let status = wait_exit(&mut session);
+    assert!(status.success(), "status={status:?}");
+    assert_eq!(session.status(), termnix::SessionStatus::Reaped);
+    assert!(
+        session.exit_source().is_none(),
+        "exit fd should be gone after reap"
+    );
+}
+
+#[test]
+fn exit_source_is_none_after_close() {
+    let mut session = spawn_session("while :; do sleep 30; done");
+    let before = session.exit_source();
+    assert!(before.is_some(), "exit fd should exist while live");
+
+    session.close();
+    assert_eq!(session.status(), termnix::SessionStatus::Closing);
+    assert!(
+        session.fd().is_none(),
+        "master fd should be gone after close"
+    );
+    assert!(
+        session.exit_source().is_none(),
+        "exit fd should be gone after close"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn exit_source_becomes_readable_when_the_child_exits() {
+    use std::os::fd::RawFd;
+
+    let mut session = spawn_session("sleep 0.2");
+    let Some(pidfd) = session.exit_source() else {
+        // A kernel or filter without `pidfd_open` leaves the session without
+        // an exit fd; there is nothing to assert about readiness then.
+        return;
+    };
+
+    // Before the child exits the pidfd is not readable.
+    let mut pollfd = libc::pollfd {
+        fd: pidfd as RawFd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pollfd, 1, 50) };
+    assert_eq!(rc, 0, "pidfd should not be ready before exit");
+
+    // Once the child exits the pidfd becomes readable, without reaping it.
+    let rc = unsafe { libc::poll(&mut pollfd, 1, 5000) };
+    assert!(rc > 0, "pidfd should be ready after exit, rc={rc}");
+    assert_ne!(
+        pollfd.revents & libc::POLLIN,
+        0,
+        "revents={}",
+        pollfd.revents
+    );
+    assert!(
+        session.exit_status().is_none(),
+        "readable pidfd must not reap on its own"
+    );
+
+    // Following the readiness with `try_wait()` records the exit, as before.
+    let status = session.try_wait().expect("try_wait").expect("exited");
+    assert!(status.success(), "status={status:?}");
+}
+
+#[test]
 fn child_pid_is_the_child_process_group() {
     // The child runs `setsid`, so its pid doubles as its process group id; this
     // is the fact a caller relies on to signal or inspect the whole group.

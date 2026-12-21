@@ -23,7 +23,9 @@ use crate::size::Size;
 /// A child process attached to a PTY.
 ///
 /// The master side is owned by this type and can be read, written, resized, and
-/// registered with an external event loop via [`AsRawFd`].
+/// registered with an external event loop via [`AsRawFd`]. Where the kernel
+/// offers `pidfd_open`, the type also owns a `pidfd` that becomes readable
+/// when the child exits; see [`PtyProcess::exit_fd()`].
 ///
 /// # Drop behavior
 ///
@@ -41,6 +43,9 @@ pub(crate) struct PtyProcess {
     master: File,
     child: Child,
     reaped_status: Option<ExitStatus>,
+    /// A `pidfd` opened at spawn, readable once the child exits, or `None`
+    /// when the kernel or platform does not offer one.
+    exit_fd: Option<File>,
 }
 
 impl PtyProcess {
@@ -79,6 +84,12 @@ impl PtyProcess {
         // refactor cannot move them into a longer-lived value on the error path.
         let child = command.spawn()?;
 
+        // Best effort: a kernel without `pidfd_open`, or a filter that refuses
+        // it, leaves the session without an exit fd instead of failing the
+        // spawn. The child has already been reaped by `child`'s `Drop` if
+        // this fails.
+        let exit_fd = open_pidfd(child.id());
+
         // The parent retains only the master. `slave` is not moved into
         // `PtyProcess`, so leaving this function closes it and lets the parent
         // observe EOF once the child exits and closes its stdio.
@@ -86,6 +97,7 @@ impl PtyProcess {
             master,
             child,
             reaped_status: None,
+            exit_fd,
         })
     }
 
@@ -105,6 +117,14 @@ impl PtyProcess {
     /// The value is available from spawn until the child is reaped.
     pub(crate) fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Returns the `pidfd` opened at spawn, or `None` when there is none.
+    ///
+    /// The fd is owned by this value; [`PtyProcess::into_closing`] closes it
+    /// along with the master.
+    pub(crate) fn exit_fd(&self) -> Option<RawFd> {
+        self.exit_fd.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     /// Checks whether the child has exited without blocking.
@@ -174,8 +194,10 @@ impl PtyProcess {
             master,
             child,
             reaped_status,
+            exit_fd,
         } = self;
         drop(master);
+        drop(exit_fd);
         match reaped_status {
             Some(status) => ClosingPtyProcess {
                 state: ClosingState::Reaped { status },
@@ -630,6 +652,44 @@ fn set_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
     // SAFETY: Same fd; only updates the status flags.
     check_libc_non_neg(unsafe { libc::fcntl(fd, libc::F_SETFL, new_flags) })?;
     Ok(())
+}
+
+/// Opens a `pidfd` for `pid`, or returns `None` where one cannot be opened.
+///
+/// `pidfd_open(2)` needs Linux 5.3 and the `pidfd_open` syscall number. A
+/// kernel without it answers `ENOSYS`; a filter can answer `EPERM`; an
+/// unexpected answer is also treated as "no fd" so a spawn never fails for
+/// want of an exit readiness that only saves a timer. The returned file is
+/// close-on-exec.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[expect(
+    unsafe_code,
+    reason = "libc::syscall invokes the raw pidfd_open syscall"
+)]
+fn open_pidfd(pid: u32) -> Option<File> {
+    // SAFETY: `pidfd_open` takes a pid and a flags word by value and returns a
+    // fresh fd or -1; no pointers are passed.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let fd = fd as RawFd;
+    // The syscall does not guarantee close-on-exec; children are spawned from
+    // the same process and must not inherit the parent's pidfd.
+    if set_cloexec(fd).is_err() {
+        // SAFETY: `fd` was just created by this call and is not shared.
+        unsafe {
+            libc::close(fd);
+        }
+        return None;
+    }
+    // SAFETY: `pidfd_open` returned a new, owned, close-on-exec descriptor.
+    Some(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn open_pidfd(_pid: u32) -> Option<File> {
+    None
 }
 
 /// Checks a libc return value where `0` means success.
