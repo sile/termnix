@@ -29,7 +29,8 @@
 //!         break;
 //!     }
 //! #   let _ = interests;
-//!     // 3. poll(...) on session.fd() for interests, then loop.
+//!     // 3. poll(...) on session.fd() for interests, with a bounded timeout
+//!     //    while the child is not yet reaped, then loop.
 //! #   break;
 //! }
 //! # Ok(())
@@ -40,6 +41,19 @@
 //! usefully wait for, not what `pump_io` can do right now. Waiting while
 //! `needs_pump()` is still true can hang, because the session has work that
 //! produces no further readiness edge.
+//!
+//! Step 3 must not block indefinitely. `interests()` is about the fd only:
+//! it covers reading and writing, never the child's exit, which is observed
+//! by [`Session::try_wait()`]. Once [`SessionStatus::Eof`] is reached there
+//! is nothing left to read, so `interests()` is empty (unless bytes are still
+//! queued to write), while the child may still be unreaped; a poll with no
+//! timeout, or with `-1`, then waits for a readiness edge that can never come
+//! and never calls `try_wait()` again. A loop that waits on the fd must
+//! therefore bound its timeout (or otherwise keep calling `try_wait()`) while
+//! any session is in [`SessionStatus::Eof`], or in general may hold an
+//! unreaped child. The examples do this: `examples/headless.rs` and
+//! `examples/tuinix.rs` poll the child every 50 ms and cap the poll timeout at
+//! the next process poll.
 //!
 //! The session never owns a poll loop and takes no readiness flags: the fd is
 //! non-blocking, so `pump_io` learns what is possible from the `WouldBlock`
@@ -453,6 +467,16 @@ impl Session {
     ///
     /// Re-read after any state change (notably after `enqueue_input`, which
     /// may turn on the writable interest) and after every `pump_io`.
+    ///
+    /// These cover the fd's I/O only: readable while there may be output to
+    /// read, writable while bytes are queued to write. Child exit is not part
+    /// of this readiness -- it is observed with [`Session::try_wait()`], which
+    /// the fd never wakes on its own. In particular, once [`Session::status()`]
+    /// is [`SessionStatus::Eof`] `readable` is false and, with nothing queued
+    /// to write, the whole set is empty, even if the child is still unreaped.
+    /// A poll loop blocking on `interests()` with no timeout therefore stops
+    /// calling `try_wait()` just when that is the only way to notice the exit:
+    /// bound the timeout (see [`Session`]).
     pub fn interests(&self) -> Interests {
         if self.phase == Phase::Closing || self.phase == Phase::Reaped {
             return Interests::default();
@@ -739,6 +763,13 @@ impl Session {
     ///
     /// A child that has exited is not a session that is over; for the yes/no
     /// question alone, [`Session::exit_status()`] answers without a syscall.
+    ///
+    /// This is the only way to notice that the child has exited: the ready
+    /// interest reported by [`Session::interests()`] does not cover it, and
+    /// once the session is [`SessionStatus::Eof`] `interests()` can be empty
+    /// while the child is still unreaped. A loop that blocks on the fd must
+    /// call `try_wait()` (or bound its poll timeout) so it keeps doing so; see
+    /// [`Session`].
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         if let Some(status) = self.exit_status {
             return Ok(Some(status));
