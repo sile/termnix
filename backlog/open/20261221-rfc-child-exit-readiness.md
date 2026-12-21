@@ -4,11 +4,10 @@
 
 Give a session a second readiness source for the direct child's exit, so a
 poll loop can wait on it the way it waits on I/O instead of waking on a
-timer. `Session::exit_source()` returns a value describing how to wait for
-the child to be reaped -- a `pidfd` where the kernel has one -- for a loop
-that registers fds, and `ExitSource::poll_timeout()` gives the bound a loop
-should use where it does not. Neither changes `interests()`, which stays
-about I/O, nor changes that `try_wait()` is what records the exit.
+timer. `Session::exit_source()` returns the `pidfd` a session opened for its
+direct child, or `None` where the platform has none. It does not change
+`interests()`, which stays about I/O, nor change that `try_wait()` is what
+records the exit.
 
 ## Motivation
 
@@ -29,63 +28,47 @@ thing the caller has to remember, and it is the trap the feedback says it is:
 nothing in the readiness the session reports reminds a caller that child exit
 is not among it.
 
+The exit readiness this RFC adds is Linux-only. Where there is no `pidfd`
+(macOS, kernels before 5.3, or `pidfd_open` refused by a filter), the session
+reports no source and the caller keeps the bounded timeout it uses today. The
+RFC does not drop those platforms; it says honestly that only a kernel with
+`pidfd` can make the exit a wakeup, and leaves the timer where it already is --
+in the caller's loop, not hidden inside the library.
+
 ## Design
 
-Add one type and one method to `Session`:
+Add one method to `Session`:
 
 ```rust
-/// How a poll loop can wait for the direct child's exit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExitSource {
-    /// A fd that becomes readable when the direct child has exited.
+impl Session {
+    /// A fd that becomes readable when the direct child has exited, or
+    /// `None` when the platform has none, the child has been reaped, or the
+    /// session no longer owns it.
     ///
     /// A second fd, distinct from `Session::fd()`: the caller registers both
     /// and polls them together, reading `POLLIN` on the first for I/O and on
     /// this one for the child's exit. Owned by the session and valid until the
     /// child is reaped or the session is dropped; the session closes it, so
     /// the caller does not.
-    Fd(RawFd),
-    /// No fd is available on this platform; bound the loop with
-    /// `ExitSource::poll_timeout()`.
-    Timer,
-}
-
-impl ExitSource {
-    /// Milliseconds until the next time the child should be polled, or
-    /// `None` when no timer is needed.
-    ///
-    /// `Some(ms)` on `Timer` while the child is unreaped: 50 ms. `None` on
-    /// `Fd` (the fd is the wakeup) and on `Timer` once the child is reaped.
-    pub fn poll_timeout(&self) -> Option<u32>;
-}
-
-impl Session {
-    /// How a poll loop can wait for the direct child's exit, or `None` once
-    /// the child has been reaped or the session no longer owns it.
     ///
     /// Returns the fd opened at spawn; it performs no syscall and the answer
     /// does not change while the child is unreaped.
-    pub fn exit_source(&self) -> Option<ExitSource>;
+    pub fn exit_source(&self) -> Option<RawFd>;
 }
 ```
 
-The timer is on `ExitSource` rather than on `Session`, so the two reasons
-for "nothing to wait on" are not folded into one `None` from the session: an
-`Fd` has no timer, a reaped child has nothing at all, and a `Timer` with an
-unreaped child gives a number.
-
 On Linux the session opens `pidfd_open(pid, 0)` once, at spawn, and keeps it
-for the life of the child; `exit_source()` returns `Some(ExitSource::Fd(pidfd))`
-without a syscall. `pidfd_open` needs Linux 5.3 and the `pidfd_open` syscall
-number; where the call fails with `ENOSYS`, `EINVAL` or `EPERM`, or the target
-is not Linux, the session records `Timer` instead of failing the spawn.
-`Timer`'s 50 ms is slower than the 10 ms a loop can pick of its own accord
-(a sheet that closes when its child exits might poll every 10 ms while in
-`Eof`); the RFC accepts that, because on a kernel with `pidfd` the wakeup is
-the exit itself, and without one the bound is the only alternative.
+for the life of the child; `exit_source()` returns `Some(pidfd)` without a
+syscall. `pidfd_open` needs Linux 5.3 and the `pidfd_open` syscall number;
+where the call fails with `ENOSYS`, `EINVAL` or `EPERM`, or the target is not
+Linux, the session records that it has no exit fd instead of failing the
+spawn. On those platforms `exit_source()` returns `None` for the whole life
+of the child, and the caller keeps the bounded timeout it already uses while
+in `Eof`: the module doc's advice to bound the timeout is unchanged and is
+what a macOS caller does.
 
-The pidfd is closed when the session is dropped or reaped. `ExitSource::Fd`
-is valid while the session is `Live` or `Eof` with the child unreaped. In
+The pidfd is closed when the session is dropped or reaped. `exit_source()`
+is `Some` while the session is `Live` or `Eof` with the child unreaped. In
 `Closing` the master is closed, so the pidfd is closed too: `exit_source()`
 returns `None` and a loop reaps a closing session by calling `try_wait()` on
 its own schedule, since there is no readiness to wait for. A readable pidfd
@@ -107,16 +90,11 @@ for session in sessions.iter_mut() {
     if let Some(fd) = session.fd() {
         fds.push(pollfd { fd, events, revents: 0 });
     }
-    if let Some(source) = session.exit_source() {
-        match source {
-            ExitSource::Fd(pidfd) => {
-                fds.push(pollfd { fd: pidfd, events: POLLIN, revents: 0 });
-            }
-            ExitSource::Timer => {
-                let ms = source.poll_timeout().map(|ms| i32::try_from(ms).unwrap_or(i32::MAX));
-                timeout = timeout.min(ms); // smallest bound across sessions
-            }
-        }
+    if let Some(pidfd) = session.exit_source() {
+        fds.push(pollfd { fd: pidfd, events: POLLIN, revents: 0 });
+    } else if session.status() == SessionStatus::Eof {
+        // No exit fd on this platform: bound the wait so try_wait() runs.
+        timeout = timeout.min(Some(i32::try_from(PROCESS_POLL_INTERVAL).unwrap_or(i32::MAX)));
     }
 }
 // poll(fds, timeout.unwrap_or(-1))
@@ -125,8 +103,8 @@ for session in sessions.iter_mut() {
 ```
 
 The loop keeps its own index-to-session map: `fds` has one entry per fd, not
-one per session, since a session with an `Fd` source contributes two. A
-readable entry from `exit_source()` is handled the same as an `Eof` session's
+one per session, since a session with an exit fd contributes two. A readable
+entry from `exit_source()` is handled the same as an `Eof` session's
 `try_wait()`, so the poll result needs no new kind of event beyond "this
 session's fd or exit fd is ready". No existing call's meaning changes:
 `interests()` is still I/O only, and a caller that ignores `exit_source()`
@@ -148,8 +126,16 @@ losing which one. A separate source keeps `fd()` and `interests()` a pair.
 
 **Hide the timer behind the session (`timerfd`).** A `timerfd` would remove
 the 50 ms from the caller's code but not from the machine: it is the same
-sleep, now one the caller cannot see or tune. `poll_timeout()` says the
-number out loud and lets a caller with its own deadline take the minimum.
+sleep, now one the caller cannot see or tune, and it would force the library
+to pick a number for a loop that already has its own deadline.
+
+**Report the timer from `Session` (`ExitSource::Timer`).** A first draft had
+`exit_source()` return an enum with a `Timer` arm and a `poll_timeout()`
+method. That kept a number in the library that is slower than what the
+caller picks itself (10 ms in `tumu`'s `EOF_REAP_TIMEOUT_MS`), and it made
+`exit_source()` answer two questions at once. Dropping it leaves `None` to
+mean only "no exit fd here", and a loop that has no exit fd is the same loop
+it has today: bound the timeout while the child is unreaped.
 
 **Do nothing; the docs say to bound the timeout.** That is where the code is
 after [20261221-feedback-191859](../closed/20261221-feedback-191859.md), and
@@ -158,10 +144,6 @@ child that is already gone, and leaves remembering to pay it to the caller.
 
 ## Open questions
 
-- Is `ExitSource::Timer` worth its own variant, or should `exit_source()`
-  return `Option<RawFd>` and a separate `uses_timer()`? A single enum is what
-  a loop matches on, and the two arms are the two ways to wait; expected: keep
-  the enum.
 - Does a closing session need a source of its own, or is `exit_source()`
   returning `None` in `Closing` enough? A loop that polls a `Closing` session's
   pidfd that was already closed would poll a stale fd; expected: `None` in
