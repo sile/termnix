@@ -76,6 +76,31 @@ means the child exited; the loop follows it with `try_wait()` as it always
 did, so no new way of reaping is introduced and `try_wait()` remains the only
 call that records the status.
 
+### What `Closing` costs, and why `None` there is accepted
+
+`close()` is usually called right after `terminate()`/`force_terminate()`, so
+the child is usually gone or about to be. When it is not -- a child that
+ignores `SIGTERM`, a grandchild that still holds the PTY -- the `Closing`
+phase lasts until the reap and a loop that has no exit fd there is back on its
+own timer, exactly as today. So the win is the `Eof` case only; a session that
+enters `Closing` with a live child still pays a poll per bound until reaped.
+
+The non-Linux `None` also means a loop cannot tell "this platform has no exit
+fd" from "this session is `Closing`" from "this child is already reaped" by
+looking at `exit_source()` alone; a loop that wants to pick a timeout from it
+tests `status()` as well (`Eof` and `Closing` both need the bound when no exit
+fd is returned).
+
+Keeping the pidfd in `Closing` instead is possible: `ClosingPtyProcess` would
+carry the fd alongside its `Unreaped`/`Reaped`/`OwnershipLost` state, and
+`exit_source()` would return `Some` there too, which also simplifies the
+loop's branch (an fd if there is one, a bound if not). The RFC does not do
+this because `close()` already means "drop every fd and discard I/O", and
+leaving one fd alive after it is an exception to that meaning for a phase that
+is usually short; moving the fd into the closing state adds ownership
+questions (`OwnershipLost` in particular). That trade is a choice, not a
+deduction from the design, and is the first open question below.
+
 The module doc's loop sample gains a step, roughly:
 
 ```rust
@@ -92,8 +117,9 @@ for session in sessions.iter_mut() {
     }
     if let Some(pidfd) = session.exit_source() {
         fds.push(pollfd { fd: pidfd, events: POLLIN, revents: 0 });
-    } else if session.status() == SessionStatus::Eof {
-        // No exit fd on this platform: bound the wait so try_wait() runs.
+    } else if matches!(session.status(), SessionStatus::Eof | SessionStatus::Closing) {
+        // No exit fd here (this platform, or Closing): bound the wait so
+        // try_wait() runs. Non-Linux sessions stay in this branch throughout.
         timeout = timeout.min(Some(i32::try_from(PROCESS_POLL_INTERVAL).unwrap_or(i32::MAX)));
     }
 }
@@ -106,9 +132,11 @@ The loop keeps its own index-to-session map: `fds` has one entry per fd, not
 one per session, since a session with an exit fd contributes two. A readable
 entry from `exit_source()` is handled the same as an `Eof` session's
 `try_wait()`, so the poll result needs no new kind of event beyond "this
-session's fd or exit fd is ready". No existing call's meaning changes:
-`interests()` is still I/O only, and a caller that ignores `exit_source()`
-behaves exactly as today.
+session's fd or exit fd is ready". When `exit_source()` turns `None` (the
+child was reaped, the session closed, or it was `Closing` from the start) the
+loop drops that fd from its poll set, the same rule it already applies to
+`fd()`. No existing call's meaning changes: `interests()` is still I/O only,
+and a caller that ignores `exit_source()` behaves exactly as today.
 
 ## Alternatives
 
@@ -148,7 +176,18 @@ child that is already gone, and leaves remembering to pay it to the caller.
   returning `None` in `Closing` enough? A loop that polls a `Closing` session's
   pidfd that was already closed would poll a stale fd; expected: `None` in
   `Closing`, and a caller that keeps closing sessions reaps them with
-  `try_wait()` on its own timer.
+  `try_wait()` on its own timer. This is the cost section's trade: the `Eof`
+  win is forfeited for sessions that enter `Closing` with a live child. If
+  that turns out to matter, the alternative is to carry the pidfd into
+  `ClosingPtyProcess` and make `exit_source()` return `Some` in `Closing` as
+  well; it is a small change in the pty layer and a simplification of the
+  loop's branch, and it should be decided on whether a `Closing` child that
+  lingers is a real case in practice.
+- A loop that keeps fd numbers across rounds has to drop the exit fd from its
+  poll set when `exit_source()` turns `None` (close, reap, or `Closing`), the
+  same rule it already has for `fd()`. With two fds per session there are two
+  chances to miss the unregistration, so the module doc's sample has to say so
+  explicitly.
 - Does a `pidfd` need to be dup'd for a caller that shares the poll loop
   between threads? `Session` is `&mut` for its lifecycle calls, so a loop
   that owns the session can poll the raw fd directly; if a caller wants to
