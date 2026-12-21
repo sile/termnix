@@ -202,4 +202,26 @@ child that is already gone, and leaves remembering to pay it to the caller.
 
 ## Outcome
 
-<!-- NOKORI_TODO: leave empty while the RFC is open. -->
+Accepted; landed as commit `ca66393` on `main` (PR #33):
+
+- `Session::exit_source() -> Option<RawFd>` in `src/session.rs`, backed by
+  `PtyProcess::exit_fd()` in `src/pty.rs`. The pidfd is opened once at spawn
+  with `pidfd_open(pid, 0)` and kept on the `PtyProcess`; it is closed when the
+  master is closed (`into_closing`) and is never handed out in `Closing` or
+  after a reap.
+- The Linux gate is `any(target_os = "linux", target_os = "android")`, not
+  `target_os = "linux"` alone: this crate is developed on Termux, where the
+  target is `android` and the pidfd syscall is present in `libc`.
+- `open_pidfd` does not fail a spawn. Any error from the syscall (including
+  `ENOSYS` and `EPERM`) leaves the session without an exit fd; the returned fd
+  is given `FD_CLOEXEC` so a later spawn's child does not inherit it.
+- The module doc's loop sample, `examples/headless.rs`, and
+  `examples/tuinix.rs` register the exit fd alongside `Session::fd()` and
+  treat a readable exit fd as "forward this session to `try_wait()`". The
+  tuinix example drops the process-poll timeout to `-1` when every session has
+  an exit fd, and keeps the 50 ms bound otherwise.
+- Tests cover the fd being stable and distinct from the master, disappearing
+  on reap and on close, and becoming readable when the child exits without
+  reaping it (skipped where `pidfd_open` is unavailable).
+
+Open questions are left as recorded; none blocked the implementation.
